@@ -32,6 +32,8 @@ from agents.evaluation_agent import run_evaluation_agent
 from agents.followup_agent import handle_followup, get_cache_hit_rate, store_followup_cache
 from agents.synthesis_agent import synthesize_report
 from ui.report_renderer import render_discovery_cards, render_layered_report
+from memory.episodic import EpisodicMemory
+from memory.semantic import SemanticMemory
 
 HAS_TAVILY = bool(os.getenv("TAVILY_API_KEY"))
 HAS_LLM = bool(os.getenv("DEEPSEEK_API_KEY"))
@@ -161,6 +163,8 @@ def _init_session_state():
     st.session_state.messages = []
     st.session_state.last_analysis = None
     st.session_state.cache_counter = {"hits": 0, "misses": 0}
+    st.session_state.episodic = EpisodicMemory()
+    st.session_state.semantic = SemanticMemory()
 
 def _session_display_name(sid, data):
     name = data.get("name")
@@ -190,6 +194,8 @@ def _save_current_session():
         "last_analysis": st.session_state.get("last_analysis"),
         "cache_counter": st.session_state.get("cache_counter", {}),
         "created_at": sid.replace("session_", ""),
+        "episodic_summary": st.session_state.get("episodic", EpisodicMemory()).summary,
+        "episodic_count": st.session_state.get("episodic", EpisodicMemory()).compress_count,
     }
     st.session_state.sessions = sessions
 
@@ -199,6 +205,11 @@ def _load_session(sid):
     st.session_state.messages = data.get("messages", [])
     st.session_state.last_analysis = data.get("last_analysis")
     st.session_state.cache_counter = data.get("cache_counter", {"hits": 0, "misses": 0})
+    ep = EpisodicMemory()
+    ep.summary = data.get("episodic_summary", "")
+    ep.compress_count = data.get("episodic_count", 0)
+    st.session_state.episodic = ep
+    st.session_state.semantic = SemanticMemory()
 
 if "current_session_id" not in st.session_state:
     st.session_state.current_session_id = _new_session_id()
@@ -339,6 +350,13 @@ if user_input:
     elif intent["intent_mode"] == "analysis":
         category = intent.get("target_category") or user_input
 
+        # Semantic memory: search similar categories for historical context
+        sem = st.session_state.get("semantic", SemanticMemory())
+        similar = sem.search(category, k=2)
+        if similar:
+            ref_names = ", ".join(r.get("category", "?") for r in similar)
+            st.info(f"已检索到相似品类历史分析: {ref_names}")
+
         with st.spinner(f"分析中 1/3 · 正在调研 {category} 市场数据..."):
             if not DEMO_MODE:
                 market_result = run_market_agent(category)
@@ -388,6 +406,19 @@ if user_input:
         }
         st.session_state.last_analysis = report
 
+        # Semantic memory: save key findings for cross-session retrieval
+        sem = st.session_state.get("semantic", SemanticMemory())
+        mkt = market_result.get("market_data", {})
+        comp = competitor_result.get("competitor_data", {})
+        sem.add(
+            category=category,
+            key_findings=eval_result.get("key_findings", []),
+            recommend_score=eval_result.get("recommend_score", 0),
+            risk_level=eval_result.get("risk_level", ""),
+            market_trend=mkt.get("growth_trend", ""),
+            cr5=comp.get("cr5_estimate"),
+        )
+
         summary = f"**分析完成** · {category} · {user_type}"
         st.session_state.messages += [
             {"role": "user", "content": user_input, "type": "text"},
@@ -401,6 +432,12 @@ if user_input:
             {"role": "user", "content": user_input, "type": "text"},
             {"role": "assistant", "content": response, "type": "text"},
         ]
+
+    # Episodic memory: compress old messages when token threshold exceeded
+    ep = st.session_state.get("episodic", EpisodicMemory())
+    if ep.should_compress(st.session_state.messages):
+        ep.compress(st.session_state.messages)
+        st.session_state.episodic = ep
 
     _save_current_session()
 

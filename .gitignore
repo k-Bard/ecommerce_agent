@@ -4,3 +4,4 @@ __pycache__/
 *.tmp.*
 *.png
 page_text.txt
+semantic_store.json
